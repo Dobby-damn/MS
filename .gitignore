@@ -1,0 +1,25 @@
+dist/
+*.log
+.tools/
+
+# Reference software and generated release packages
+MS/
+*.zip
+*.exe
+*.dll
+*.pdb
+bin/
+obj/
+
+# Local credentials, settings, records and screenshots
+.env
+.env.*
+!.env.example
+settings.json
+records.json
+practice-capture/
+captures/
+*.sqlite3
+*.db
+*.key
+*.pem
