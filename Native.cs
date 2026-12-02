@@ -23,6 +23,35 @@ namespace InterviewCorgi
         [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr(IntPtr hwnd, int index);
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)] static extern IntPtr SetWindowLongPtr(IntPtr hwnd, int index, IntPtr value);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out WindowRect rect);
+        [DllImport("user32.dll", SetLastError = true)] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
+        [StructLayout(LayoutKind.Sequential)] struct WindowRect { public int Left, Top, Right, Bottom; }
+        static bool Overlaps(WindowRect a, WindowRect b) { return a.Left < b.Right && b.Left < a.Right && a.Top < b.Bottom && b.Top < a.Bottom; }
+        // EnumWindows walks from the front of the desktop's Z-order to the back.
+        // Only a visible, overlapping, external topmost window can cover this overlay pair.
+        public static bool RestoreOverlayOrder(Window body, Window header)
+        {
+            if(body==null || header==null || !body.IsVisible || !header.IsVisible)return false;
+            IntPtr bodyHandle=new WindowInteropHelper(body).Handle, headerHandle=new WindowInteropHelper(header).Handle;
+            if(bodyHandle==IntPtr.Zero || headerHandle==IntPtr.Zero)return false;
+            WindowRect bounds;
+            if(!GetWindowRect(bodyHandle,out bounds))return false;
+            bool covered=(GetWindowLongPtr(headerHandle,-20).ToInt64()&8L)==0 || (GetWindowLongPtr(bodyHandle,-20).ToInt64()&8L)==0;
+            uint mine=(uint)Process.GetCurrentProcess().Id;
+            EnumWindows(delegate(IntPtr hwnd,IntPtr ignored){
+                if(hwnd==bodyHandle)return false;
+                if(!IsWindowVisible(hwnd) || (GetWindowLongPtr(hwnd,-20).ToInt64()&8L)==0)return true;
+                uint pid;GetWindowThreadProcessId(hwnd,out pid);if(pid==mine)return true;
+                WindowRect other;if(GetWindowRect(hwnd,out other) && Overlaps(bounds,other)){covered=true;return false;}
+                return true;
+            },IntPtr.Zero);
+            if(!covered)return false;
+            const uint keepPositionAndFocus=0x0001u|0x0002u|0x0010u; // NOSIZE, NOMOVE, NOACTIVATE
+            bool bodyRaised=SetWindowPos(bodyHandle,new IntPtr(-1),0,0,0,0,keepPositionAndFocus);
+            bool headerRaised=SetWindowPos(headerHandle,new IntPtr(-1),0,0,0,0,keepPositionAndFocus);
+            return bodyRaised && headerRaised;
+        }
         public static void SetOverlayInput(Window window, bool passThrough)
         {
             IntPtr hwnd = new WindowInteropHelper(window).EnsureHandle();
@@ -364,10 +393,13 @@ namespace InterviewCorgi
         bool ignoreMouse;
         DispatcherTimer timer;
         readonly Stopwatch clock = Stopwatch.StartNew();
+        long mouseDownCount, mouseUpCount, keyboardDownCount, keyboardUpCount;
+        long gestureCaptureCount, shortcutCaptureCount, captureRequestCount;
+        long lastMouseAt, lastKeyboardAt, lastCaptureAt;
 
         public GlobalInput()
         {
-            gesture.Triggered += RequestCapture;
+            gesture.Triggered += thinking => { Interlocked.Increment(ref gestureCaptureCount); RequestCapture(thinking); };
             shortcuts.Triggered += DispatchShortcut;
             foreach(string action in ShortcutKeys.Actions)shortcuts.Set(action,ShortcutKeys.Default(action));
         }
@@ -406,6 +438,7 @@ namespace InterviewCorgi
         }
         void DispatchShortcut(string action,bool? thinking)
         {
+            if(action=="Capture")Interlocked.Increment(ref shortcutCaptureCount);
             switch (action)
             {
                 case "Capture":RequestCapture(thinking);break;case "ToggleInterview":Raise(ToggleInterview);break;
@@ -423,9 +456,28 @@ namespace InterviewCorgi
         }
         void RequestCapture(bool? thinking)
         {
+            Interlocked.Increment(ref captureRequestCount);
+            Interlocked.Exchange(ref lastCaptureAt,clock.ElapsedMilliseconds);
             var handler = CaptureRequested;
             if (handler != null) Raise(delegate { handler(thinking); });
         }
+        public void ResetDiagnosticCounts()
+        {
+            Interlocked.Exchange(ref mouseDownCount,0);Interlocked.Exchange(ref mouseUpCount,0);
+            Interlocked.Exchange(ref keyboardDownCount,0);Interlocked.Exchange(ref keyboardUpCount,0);
+            Interlocked.Exchange(ref gestureCaptureCount,0);Interlocked.Exchange(ref shortcutCaptureCount,0);
+            Interlocked.Exchange(ref captureRequestCount,0);
+            Interlocked.Exchange(ref lastMouseAt,0);Interlocked.Exchange(ref lastKeyboardAt,0);
+            Interlocked.Exchange(ref lastCaptureAt,0);
+        }
+        public string DiagnosticSummary()
+        {
+            return "全局监听安装结果："+(mouseHook!=IntPtr.Zero?"鼠标成功":"鼠标失败")+"、"+(keyboardHook!=IntPtr.Zero?"键盘成功":"键盘失败")+"（安装成功不代表此刻仍收到事件）"+
+                "\n鼠标按下 / 松开："+Interlocked.Read(ref mouseDownCount)+" / "+Interlocked.Read(ref mouseUpCount)+"；最近："+Ago(Interlocked.Read(ref lastMouseAt))+
+                "\n键盘按下 / 松开："+Interlocked.Read(ref keyboardDownCount)+" / "+Interlocked.Read(ref keyboardUpCount)+"；最近："+Ago(Interlocked.Read(ref lastKeyboardAt))+
+                "\n三击或长按触发："+Interlocked.Read(ref gestureCaptureCount)+"；自定义识题键触发："+Interlocked.Read(ref shortcutCaptureCount)+"；请求截图："+Interlocked.Read(ref captureRequestCount)+"；最近："+Ago(Interlocked.Read(ref lastCaptureAt));
+        }
+        string Ago(long at){return at==0?"尚无":"约 "+Math.Max(0,(clock.ElapsedMilliseconds-at)/1000)+" 秒前";}
         void TimerTick(object sender, EventArgs e)
         {
             if (MouseTriggerEnabled) gesture.Tick(clock.ElapsedMilliseconds); else gesture.Reset();
@@ -442,6 +494,7 @@ namespace InterviewCorgi
                 else if(mouseMessage==0x204||mouseMessage==0x205){mouseKey=2;mousePressed=mouseMessage==0x204;}
                 else if(mouseMessage==0x207||mouseMessage==0x208){mouseKey=4;mousePressed=mouseMessage==0x207;}
                 else if(mouseMessage==0x20B||mouseMessage==0x20C){mouseKey=(data.mouseData>>16)==1?5:6;mousePressed=mouseMessage==0x20B;}
+                if(mouseKey!=0&&(data.flags&1)==0){if(mousePressed)Interlocked.Increment(ref mouseDownCount);else Interlocked.Increment(ref mouseUpCount);Interlocked.Exchange(ref lastMouseAt,clock.ElapsedMilliseconds);}
                 if(IsEditingShortcut())shortcuts.Reset();
                 else if(mouseKey!=0){if(!mousePressed||!OwnWindowAt(data.point))shortcuts.Key(mouseKey,mousePressed,clock.ElapsedMilliseconds);}
                 else if(mouseMessage==0x20A){int wheel=(short)(data.mouseData>>16);if(wheel!=0){int key=wheel>0?ShortcutKeys.WheelUp:ShortcutKeys.WheelDown;shortcuts.Key(key,true,clock.ElapsedMilliseconds);shortcuts.Key(key,false,clock.ElapsedMilliseconds);}}
@@ -486,6 +539,8 @@ namespace InterviewCorgi
                 if(IsEditingShortcut()){shortcuts.Reset();return CallNextHookEx(keyboardHook,code,message,pointer);}
                 var data = (KeyboardData)Marshal.PtrToStructure(pointer, typeof(KeyboardData));
                 int msg=message.ToInt32();
+                if(msg==0x100||msg==0x104){Interlocked.Increment(ref keyboardDownCount);Interlocked.Exchange(ref lastKeyboardAt,clock.ElapsedMilliseconds);}
+                else if(msg==0x101||msg==0x105){Interlocked.Increment(ref keyboardUpCount);Interlocked.Exchange(ref lastKeyboardAt,clock.ElapsedMilliseconds);}
                 if(msg==0x100||msg==0x104)shortcuts.Key((int)data.key,true,clock.ElapsedMilliseconds);
                 else if(msg==0x101||msg==0x105)shortcuts.Key((int)data.key,false,clock.ElapsedMilliseconds);
             }

@@ -34,6 +34,7 @@ namespace InterviewCorgi
         readonly Dictionary<string,Button> nav = new Dictionary<string,Button>();
         readonly TextBlock globalStatus = Ui.Text("准备就绪",12,"#64748B");
         readonly DispatcherTimer pulse = new DispatcherTimer();
+        readonly DispatcherTimer overlayWatchdog = new DispatcherTimer();
         readonly object audioLock = new object();
         readonly List<byte> audioBuffer = new List<byte>();
         readonly Queue<string> questions = new Queue<string>();
@@ -53,6 +54,8 @@ namespace InterviewCorgi
         bool running, paused, starting, answering, transcribing, exiting, applyingAppearance;
         DateTime lastSound=DateTime.MinValue, pendingAt=DateTime.MinValue;
         int generation, practicePageIndex;
+        int captureEnteredCount, captureScreenshotCount, captureRecordedCount, captureFailureCount;
+        string lastCaptureStage="尚未触发识题", lastCaptureFailure="";
 
         public MainWindow(AppStore storeOverride = null, bool smokeMode = false)
         {
@@ -90,6 +93,12 @@ namespace InterviewCorgi
             foreach(var binding in store.Settings.ShortcutKeys){try{input.SetHotkey(binding.Key,binding.Value);}catch{globalStatus.Text="部分快捷键未恢复，请在设置页调整。";}}
             if(!smokeMode)input.Start();
             pulse.Interval=TimeSpan.FromMilliseconds(200); pulse.Tick+=(s,e)=>AudioTick(); if(!smokeMode)pulse.Start();
+            overlayWatchdog.Interval=TimeSpan.FromSeconds(3);
+            overlayWatchdog.Tick+=(s,e)=>{
+                if(interviewWindow!=null)Native.RestoreOverlayOrder(interviewWindow,interviewWindow.HeaderWindow);
+                if(practiceWindow!=null)Native.RestoreOverlayOrder(practiceWindow,practiceWindow.HeaderWindow);
+            };
+            if(!smokeMode)overlayWatchdog.Start();
             Navigate(page);
         }
         void Navigate(string name) {page=name; foreach(var pair in nav){pair.Value.Background=Ui.Brush(pair.Key==name?"#EAF1FF":"#FFFFFF"); pair.Value.Foreground=Ui.Brush(pair.Key==name?"#175CD3":"#334155");} Render();}
@@ -207,6 +216,13 @@ namespace InterviewCorgi
                 Ui.Text("左键长按 2～不足 5 秒为快速模式，至少 5 秒为思考模式；松开后截图。识题快捷键长按至少 1 秒，仅本题开启思考。",13,"#64748B"),
                 Ui.Row(Ui.Button("识别题目并回答",()=>CaptureQuestion(),true),Ui.Button("显示 / 隐藏答案窗",()=>ToggleOverlay(true))),
                 Ui.Text(pending,13,"#175CD3"))));
+            var inputDiagnostic=Ui.Text(CaptureDiagnosticSummary(),13,"#475467");
+            p.Children.Add(Ui.Card(Ui.Stack(Ui.Text("快捷操作诊断 · 测试版",20,"#101828",true),
+                Ui.Text("先重置计数，在考试窗口尝试三击和自定义识题键，离开考试窗口后点刷新。这里只统计事件次数和错误，不保存按键内容或截图。",12,"#64748B"),
+                inputDiagnostic,
+                Ui.Row(Ui.Button("刷新诊断",()=>inputDiagnostic.Text=CaptureDiagnosticSummary()),
+                    Ui.Button("重置计数",()=>{input.ResetDiagnosticCounts();captureEnteredCount=0;captureScreenshotCount=0;captureRecordedCount=0;captureFailureCount=0;lastCaptureStage="尚未触发识题";lastCaptureFailure="";inputDiagnostic.Text=CaptureDiagnosticSummary();}),
+                    Ui.Button("复制诊断",()=>Clipboard.SetText(CaptureDiagnosticSummary()))))));
             p.Children.Add(Ui.Card(Ui.Stack(Ui.Text("答题偏好",20,"#101828",true),
                 Ui.Text("修改后点击“保存答题偏好”才生效；已开始的题目沿用截图时的设置。",12,"#64748B"),
                 Ui.Row(Ui.Field("编程语言",Ui.Select(new[]{"自动识别","Python","Java","C++","C#","JavaScript","Go","SQL"},d.CodeLanguage,v=>d.CodeLanguage=v)),
@@ -248,6 +264,15 @@ namespace InterviewCorgi
             if(store.Practice.Count==0)records.Children.Add(Ui.Text("每次截图都会保存；双图模式的第一张也会立即写入历史。",13,"#94A3B8"));
             p.Children.Add(Ui.Card(records));return p;
         }
+        string CaptureDiagnosticSummary()
+        {
+            int[] binding;
+            string captureKey=store.Settings.ShortcutKeys.TryGetValue("Capture",out binding)?ShortcutKeys.Label(binding):"未设置";
+            return "左键手势："+(input.MouseTriggerEnabled?"已开启":"已关闭")+"；识题键："+captureKey+"\n"+
+                input.DiagnosticSummary()+
+                "\n进入识题："+captureEnteredCount+"；截图成功："+captureScreenshotCount+"；写入历史："+captureRecordedCount+"；前置失败："+captureFailureCount+
+                "\n最近阶段："+lastCaptureStage+(lastCaptureFailure.Length>0?"\n最近错误："+lastCaptureFailure:"");
+        }
         void SavePracticePreferences()
         {
             if(practiceDraft==null)return;
@@ -263,18 +288,23 @@ namespace InterviewCorgi
         static bool SameModel(ModelConfig a,ModelConfig b){return a.BaseUrl==b.BaseUrl&&a.Model==b.Model&&a.ApiKey==b.ApiKey;}
         async void CaptureQuestion(bool? thinkingOverride=null)
         {
+            captureEnteredCount++;lastCaptureStage="已进入识题";lastCaptureFailure="";
             if(practiceCts!=null){
+                lastCaptureStage="上一题正在生成";
                 if(practiceCancel.RequestStop()){practiceCts.Cancel();EnsureOverlay(true).SetStatus("正在停止本次回答…");}
                 else EnsureOverlay(true).SetStatus("上一题正在处理，再触发一次将停止本次回答");
                 return;
             }
             var config=CopyModel(store.Settings.Vision);
-            try{AiClient.Validate(config);}catch(Exception e){EnsureOverlay(true).SetContent("请先配置图片模型",e.Message,"未配置");return;}
+            try{AiClient.Validate(config);}catch(Exception e){captureFailureCount++;lastCaptureStage="图片模型配置检查失败";lastCaptureFailure=e.Message;EnsureOverlay(true).SetContent("请先配置图片模型",e.Message,"未配置");return;}
             QaRecord record;
             try{
+                lastCaptureStage="正在截图";
                 byte[] shot=Native.CaptureDesktopPng(Application.Current.Windows.Cast<Window>().ToArray());
+                captureScreenshotCount++;lastCaptureStage="截图成功，正在写入历史";
                 record=practiceJournal.AddCapture(shot,thinkingOverride);
-            }catch(Exception e){Ui.Error("截图或保存失败："+e.Message);return;}
+                captureRecordedCount++;lastCaptureStage="已写入历史";
+            }catch(Exception e){captureFailureCount++;lastCaptureStage="截图或保存失败";lastCaptureFailure=e.GetType().Name+"："+e.Message;EnsureOverlay(true).SetContent("截图或保存失败",e.Message,"失败");Ui.Error("截图或保存失败："+e.Message);return;}
             if(record.Status=="等待第二张"){
                 EnsureOverlay(true).SetContent("第一张已保存","切换到题目的剩余部分，再触发一次截图。","等待第二张");
                 if(page=="笔试模式")Render();return;
@@ -437,7 +467,7 @@ namespace InterviewCorgi
         bool Confirm(string text){return MessageBox.Show(this,text,"面试小柯基",MessageBoxButton.YesNo,MessageBoxImage.Question)==MessageBoxResult.Yes;}
         void DeleteShots(QaRecord r){foreach(var path in new[]{r.ScreenshotPath,r.SecondScreenshotPath}){if(!string.IsNullOrEmpty(path)&&Path.GetFullPath(path).StartsWith(Path.GetFullPath(store.DataDirectory)+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase)&&File.Exists(path))File.Delete(path);}}
         void ShowScreenshot(string path){if(string.IsNullOrEmpty(path)||!File.Exists(path))return;var w=new Window{Title="截图预览",Width=900,Height=650,WindowStartupLocation=WindowStartupLocation.CenterOwner,Owner=this};w.SourceInitialized+=(s,e)=>Native.ProtectWindow(w);var image=new System.Windows.Controls.Image{Source=new System.Windows.Media.Imaging.BitmapImage(new Uri(path)),Stretch=Stretch.Uniform};w.Content=image;w.Show();}
-        void Exit(){if(exiting)return;exiting=true;StopInterview();if(practiceCts!=null){practiceCts.Cancel();if(activePractice!=null)try{practiceJournal.Finish(activePractice,"已终止",activePractice.Answer,"用户退出程序，已保留截图和已有回答。");}catch{}}pulse.Stop();input.Dispose();tray.Visible=false;tray.Dispose();if(interviewWindow!=null){interviewWindow.AllowClose=true;interviewWindow.Close();}if(practiceWindow!=null){practiceWindow.AllowClose=true;practiceWindow.Close();}Application.Current.Shutdown();}
+        void Exit(){if(exiting)return;exiting=true;StopInterview();if(practiceCts!=null){practiceCts.Cancel();if(activePractice!=null)try{practiceJournal.Finish(activePractice,"已终止",activePractice.Answer,"用户退出程序，已保留截图和已有回答。");}catch{}}pulse.Stop();overlayWatchdog.Stop();input.Dispose();tray.Visible=false;tray.Dispose();if(interviewWindow!=null){interviewWindow.AllowClose=true;interviewWindow.Close();}if(practiceWindow!=null){practiceWindow.AllowClose=true;practiceWindow.Close();}Application.Current.Shutdown();}
     }
 }
 

@@ -23,3 +23,8 @@ captures/
 *.db
 *.key
 *.pem
+android/.gradle/
+android/.idea/
+android/local.properties
+android/**/build/
+android/releases/*.apk
